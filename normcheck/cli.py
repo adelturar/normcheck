@@ -72,18 +72,26 @@ def cmd_eval(args) -> None:
     from .index import NormIndex
 
     labels = load_labels(args.labels)
-    result = {"retrieval": retrieval_recall(NormIndex.load(args.index), labels, args.k)}
-    if not args.retrieval_only:
-        _, findings = _run_check(args)
-        if any(f.verdict != "needs_review" for f in findings):
-            result["detection"] = detection_metrics(findings, labels)
-    r = result["retrieval"]
-    print(f"Retrieval Recall@{r['k']}: {r['recall_at_k']:.0%}")
-    if d := result.get("detection"):
+    index = NormIndex.load(args.index)
+    result = {"embedder": index.embedder.name}
+    for k in sorted({1, args.k}):
+        result[f"retrieval@{k}"] = retrieval_recall(index, labels, k)
+        print(f"Retrieval Recall@{k}: {result[f'retrieval@{k}']['recall_at_k']:.0%}")
+
+    def save():
+        if args.out:
+            Path(args.out).write_text(json.dumps(result, ensure_ascii=False, indent=2),
+                                      encoding="utf-8")
+
+    save()  # метрики поиска сохраняются, даже если LLM-часть упадёт
+    if args.retrieval_only:
+        return
+    _, findings = _run_check(args)
+    if any(f.verdict != "needs_review" for f in findings):
+        d = result["detection"] = detection_metrics(findings, labels)
         print(f"Нарушения — precision {d['precision']:.0%}, recall {d['recall']:.0%}, "
               f"F1 {d['f1']:.2f}, верный пункт {d['clause_accuracy']:.0%}")
-    if args.out:
-        Path(args.out).write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+        save()
 
 
 def main(argv: list[str] | None = None) -> None:
