@@ -11,11 +11,22 @@ import re
 from dataclasses import asdict, dataclass
 
 # «4.2», «4.2.3», «4.2.3.1» в начале строки, затем пробел/точка и текст
-CLAUSE_RE = re.compile(r"^\s*(\d{1,2}(?:\.\d{1,3}){1,4})\.?\s+(\S.*)$")
+# «*» перед номером — пункт изменён (так помечают в редакциях норм РК)
+CLAUSE_RE = re.compile(r"^\s*\*?(\d{1,2}(?:\.\d{1,3}){1,4})\.?\s+(\S.*)$")
 # Заголовок раздела: «4 Электроснабжение» / «Раздел 4. Электроснабжение»
 SECTION_RE = re.compile(r"^\s*(?:Раздел\s+)?(\d{1,2})\.?\s+([А-ЯЁA-Z][^.]{2,80})$")
 PAGE_RE = re.compile(r"^\[стр\. (\d+)\]$")
+TOC_RE = re.compile(r"\.{5,}|…{2,}")  # строки оглавления: «Требования …………… 12»
+KAZAKH_CHARS = set("әғқңөұүһіӘҒҚҢӨҰҮҺІ")
 MAX_CLAUSE_CHARS = 1500
+
+
+def detect_language(text: str) -> str:
+    """Нормы РК издаются на двух языках с одинаковой нумерацией пунктов.
+    Казахский текст отличаем по специфическим буквам (ә, ғ, қ, ң, ө, ұ, ү, һ, і)."""
+    letters = sum(ch.isalpha() for ch in text) or 1
+    kz = sum(ch in KAZAKH_CHARS for ch in text)
+    return "kk" if kz / letters > 0.01 else "ru"
 
 
 @dataclass
@@ -39,7 +50,8 @@ class Clause:
         return f"{prefix}{self.text}"
 
 
-def split_clauses(text: str, source: str) -> list[Clause]:
+def split_clauses(text: str, source: str, language: str | None = "ru") -> list[Clause]:
+    """language: оставить пункты только на этом языке ("ru" / "kk"); None — все."""
     clauses: list[Clause] = []
     section = ""
     page: int | None = None
@@ -57,7 +69,7 @@ def split_clauses(text: str, source: str) -> list[Clause]:
                              section=section, page=page)
             clauses.append(current)
             continue
-        if m := SECTION_RE.match(line):
+        if (m := SECTION_RE.match(line)) and _is_heading(m.group(2)):
             section = f"{m.group(1)} {m.group(2).strip()}"
             current = None
             continue
@@ -71,7 +83,21 @@ def split_clauses(text: str, source: str) -> list[Clause]:
 
     for c in clauses:
         c.text = re.sub(r"\s+", " ", c.text).strip()[:MAX_CLAUSE_CHARS]
-    return _dedupe([c for c in clauses if len(c.text) >= 15])
+    kept = [c for c in clauses if len(c.text) >= 15 and not TOC_RE.search(c.text)]
+    if language:
+        kept = [c for c in kept if detect_language(c.text) == language]
+    return _dedupe(kept)
+
+
+def _is_heading(title: str) -> bool:
+    """Заголовок раздела: «4 ЭЛЕКТРОСНАБЖЕНИЕ» или «4 Внутренние сети».
+    Строки таблиц («12 Шахты лифтов - -») отсекаем по прочеркам и цифрам."""
+    t = title.strip()
+    if re.search(r"\s-(\s|$)|\d", t):
+        return False
+    letters = [ch for ch in t if ch.isalpha()]
+    upper = sum(ch.isupper() for ch in letters) / max(1, len(letters))
+    return upper > 0.7 or len(t.split()) <= 8
 
 
 def _dedupe(clauses: list[Clause]) -> list[Clause]:

@@ -11,3 +11,4 @@ report*.json
 .DS_Store
 .idea/
 .vscode/
+data/norms/*.pdf

@@ -42,3 +42,25 @@ def test_demo_file(demo_dir):
 
     clauses = split_clauses(load_text(demo_dir / "norms_demo.md"), source="Demo")
     assert len(clauses) == 20
+
+
+def test_amended_clause_marker_and_table_rows():
+    text = ("15 УСТРОЙСТВО СЕТЕЙ\n15.50 Розетки в сети аварийного освещения не допускаются.\n"
+            "*15.51 В ванных комнатах розетки подключают через УЗО 30 мА.\n"
+            "12 Шахты лифтов - -\n")
+    c = split_clauses(text, source="X")
+    assert [x.id for x in c] == ["15.50", "15.51"]
+    assert c[1].section.startswith("15 УСТРОЙСТВО")
+
+
+def test_bilingual_document_keeps_russian():
+    text = ("4.1 Розеткалар еденнен 1 м биіктікте орнатылуы тиіс, қабырғаға бекітіледі.\n"
+            "4.1 Розетки устанавливаются на высоте не более 1 м от пола.\n")
+    c = split_clauses(text, source="X")
+    assert len(c) == 1 and c[0].text.startswith("Розетки")
+    assert split_clauses(text, source="X", language="kk")[0].text.startswith("Розеткалар")
+
+
+def test_table_of_contents_lines_are_dropped():
+    c = split_clauses("7.6 Требования к прокладке в трубах ........................ 12\n", source="X")
+    assert c == []
