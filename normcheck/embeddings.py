@@ -5,7 +5,12 @@
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import pickle
+import re
+import time
+from pathlib import Path
 from typing import Protocol
 
 import numpy as np
@@ -24,36 +29,87 @@ def l2_normalize(x: np.ndarray) -> np.ndarray:
     return x / np.clip(norms, 1e-12, None)
 
 
+CACHE_DIR = Path.home() / ".cache" / "normcheck"
+
+
 class GeminiEmbedder:
     """Эмбеддинги через Gemini API.
 
     task_type различается для документов и запросов: модель кодирует их
     чуть по-разному, это улучшает качество поиска (асимметричный поиск).
+
+    Бесплатный тариф ограничивает число текстов в минуту, поэтому:
+    - векторы кэшируются на диске (ключ — хэш модели, task_type и текста):
+      нормы эмбеддятся один раз, повторные запуски мгновенные;
+    - при 429 ждём ровно столько, сколько просит API («retry in 30s»).
     """
 
-    def __init__(self, api_key: str, model: str, batch_size: int = 64):
+    def __init__(self, api_key: str, model: str, batch_size: int = 50,
+                 max_wait_retries: int = 20, sleep=time.sleep, cache_dir: Path | None = CACHE_DIR):
         from google import genai
 
         self.client = genai.Client(api_key=api_key)
         self.model = model
         self.name = f"gemini:{model}"
         self.batch_size = batch_size
+        self.max_wait_retries = max_wait_retries
+        self._sleep = sleep
+        self.cache_path = cache_dir / f"emb_{re.sub(r'[^\w.-]', '_', model)}.json" if cache_dir else None
+        self._cache: dict[str, list[float]] = self._load_cache()
 
     def fit(self, texts: list[str]) -> None:  # обучать нечего
         pass
 
-    def _embed(self, texts: list[str], task_type: str) -> np.ndarray:
+    # --- кэш ------------------------------------------------------------------
+    def _load_cache(self) -> dict:
+        if self.cache_path and self.cache_path.exists():
+            try:
+                return json.loads(self.cache_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                return {}
+        return {}
+
+    def _save_cache(self) -> None:
+        if self.cache_path:
+            self.cache_path.parent.mkdir(parents=True, exist_ok=True)
+            self.cache_path.write_text(json.dumps(self._cache), encoding="utf-8")
+
+    @staticmethod
+    def _key(task_type: str, text: str) -> str:
+        return hashlib.sha256(f"{task_type}\n{text}".encode()).hexdigest()
+
+    # --- API --------------------------------------------------------------------
+    def _request(self, batch: list[str], task_type: str) -> list[list[float]]:
         from google.genai import types
 
-        vectors: list[list[float]] = []
-        for i in range(0, len(texts), self.batch_size):
-            resp = self.client.models.embed_content(
-                model=self.model,
-                contents=texts[i : i + self.batch_size],
-                config=types.EmbedContentConfig(task_type=task_type),
-            )
-            vectors.extend(e.values for e in resp.embeddings)
-        return l2_normalize(np.asarray(vectors, dtype=np.float32))
+        for _ in range(self.max_wait_retries):
+            try:
+                resp = self.client.models.embed_content(
+                    model=self.model, contents=batch,
+                    config=types.EmbedContentConfig(task_type=task_type))
+                return [e.values for e in resp.embeddings]
+            except Exception as err:  # noqa: BLE001
+                text = str(err)
+                if not any(c in text for c in ("429", "RESOURCE_EXHAUSTED", "503", "UNAVAILABLE")):
+                    raise
+                m = re.search(r"retry in ([\d.]+)s|retryDelay'?: '?(\d+)s", text)
+                delay = float(next(g for g in m.groups() if g)) + 1 if m else 30.0
+                print(f"  лимит Gemini API, жду {delay:.0f} с…", flush=True)
+                self._sleep(delay)
+        raise RuntimeError("Gemini embeddings: лимит запросов не сбросился")
+
+    def _embed(self, texts: list[str], task_type: str) -> np.ndarray:
+        keys = [self._key(task_type, t) for t in texts]
+        missing = [i for i, k in enumerate(keys) if k not in self._cache]
+        for start in range(0, len(missing), self.batch_size):
+            idx = missing[start : start + self.batch_size]
+            for i, vec in zip(idx, self._request([texts[i] for i in idx], task_type)):
+                self._cache[keys[i]] = vec
+            self._save_cache()  # сохраняем после каждого батча — прогресс не теряется
+            if len(missing) > self.batch_size:
+                print(f"  эмбеддинги: {min(start + self.batch_size, len(missing))}/{len(missing)}",
+                      flush=True)
+        return l2_normalize(np.asarray([self._cache[k] for k in keys], dtype=np.float32))
 
     def embed_documents(self, texts: list[str]) -> np.ndarray:
         return self._embed(texts, "RETRIEVAL_DOCUMENT")
